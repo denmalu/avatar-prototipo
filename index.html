@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="it">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Prototipo avatar</title>
+<style>
+  body{font-family:system-ui,sans-serif;max-width:1000px;margin:24px auto;padding:0 16px;background:#f4f4f7;color:#222}
+  .row{display:flex;gap:16px;flex-wrap:wrap}
+  .box{background:#fff;border-radius:12px;padding:12px;flex:1;min-width:320px}
+  video,canvas{width:100%;border-radius:8px;background:#ddd}
+  video{transform:scaleX(-1)}
+  canvas{aspect-ratio:1;transform:scaleX(-1)}
+  input,button{font:inherit;padding:8px 10px;margin:4px 2px;border-radius:8px;border:1px solid #bbb}
+  #nome,#testo{width:55%}
+  #stato{font-weight:600;min-height:1.5em}
+</style>
+<h1>Prototipo: il tuo avatar parlante</h1>
+<div id="stato">Carico i modelli (serve internet)…</div>
+<div class="row">
+  <div class="box">
+    <video id="video" autoplay muted playsinline></video>
+    <input id="nome" placeholder="Il tuo nome">
+    <button id="registra" disabled>Registrami</button>
+    <button id="cancella">Cancella profili</button>
+    <div id="senzaCamera" hidden>
+      <p>Webcam non disponibile: usa un selfie.</p>
+      <label>Scatta o scegli una foto<br><input id="foto" type="file" accept="image/*" capture="user" disabled></label>
+    </div>
+  </div>
+  <div class="box">
+    <canvas id="avatar" width="480" height="480"></canvas>
+    <input id="testo" value="Ciao! Sono il tuo avatar.">
+    <button id="parla">Parla</button>
+  </div>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js"></script>
+<script>
+const MODELLI = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model';
+const CHIAVE = 'profiliAvatar', SOGLIA = 0.5, S = 480;
+const $ = id => document.getElementById(id);
+const video = $('video'), tela = $('avatar'), ctx = tela.getContext('2d');
+const stato = t => $('stato').textContent = t;
+let memoria = [];  // usata se il browser non permette di salvare
+const leggi = () => { try { return JSON.parse(localStorage.getItem(CHIAVE) || '[]'); } catch { return memoria; } };
+const salva = p => { memoria = p; try { localStorage.setItem(CHIAVE, JSON.stringify(p)); } catch {} };
+let scatto = null;  // selfie caricato, al posto del video
+let attivo = null, parlaDa = 0;
+
+// Nei primi piani il rilevatore può fallire: si riprova con altre risoluzioni di analisi
+async function rileva() {
+  for (const inputSize of [416, 224, 320, 160]) {
+    const ris = await faceapi
+      .detectSingleFace(scatto || video, new faceapi.TinyFaceDetectorOptions({inputSize}))
+      .withFaceLandmarks().withFaceDescriptor();
+    if (ris) return ris;
+  }
+}
+
+// Filtro fumetto: levigatura che rispetta i bordi, colori a fasce, contorni scuri
+function fumetto(c) {
+  const g = c.getContext('2d'), img = g.getImageData(0, 0, S, S), a = img.data;
+  const liscia = new Uint8ClampedArray(a), R = 4;
+  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+    const i = (y * S + x) * 4;
+    let r = 0, v = 0, b = 0, n = 0;
+    for (let dy = -R; dy <= R; dy++) for (let dx = -R; dx <= R; dx++) {
+      const xx = x + dx, yy = y + dy;
+      if (xx < 0 || yy < 0 || xx >= S || yy >= S) continue;
+      const j = (yy * S + xx) * 4;
+      const diff = Math.abs(a[j] - a[i]) + Math.abs(a[j+1] - a[i+1]) + Math.abs(a[j+2] - a[i+2]);
+      const w = Math.max(0, 1 - diff / 90);
+      r += a[j] * w; v += a[j+1] * w; b += a[j+2] * w; n += w;
+    }
+    liscia[i] = r / n; liscia[i+1] = v / n; liscia[i+2] = b / n;
+  }
+  const L = new Float32Array(S * S);
+  for (let p = 0; p < S * S; p++)
+    L[p] = .3 * liscia[p*4] + .59 * liscia[p*4+1] + .11 * liscia[p*4+2];
+  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+    const p = y * S + x, i = p * 4;
+    let bordo = 0;
+    if (x > 0 && y > 0 && x < S-1 && y < S-1) {
+      const gx = L[p-S+1] + 2*L[p+1] + L[p+S+1] - L[p-S-1] - 2*L[p-1] - L[p+S-1];
+      const gy = L[p+S-1] + 2*L[p+S] + L[p+S+1] - L[p-S-1] - 2*L[p-S] - L[p-S+1];
+      bordo = Math.min(1, Math.max(0, (Math.hypot(gx, gy) - 45) / 110));
+    }
+    const k = (Math.round(L[p] / 32) * 32 + 8) / (L[p] + 8);
+    for (let c2 = 0; c2 < 3; c2++)
+      a[i+c2] = (L[p] + (liscia[i+c2] - L[p]) * 1.35) * k * (1 - .75 * bordo);
+  }
+  g.putImageData(img, 0, 0);
+}
+
+function creaProfilo(nome, ris) {
+  const b = ris.detection.box;
+  const lato = Math.max(b.width, b.height) * 1.9;
+  const x0 = b.x + b.width / 2 - lato / 2, y0 = b.y + b.height * .4 - lato / 2;
+  const c = document.createElement('canvas'); c.width = c.height = S;
+  const g = c.getContext('2d', {willReadFrequently: true});
+  g.fillStyle = '#cfe3ff'; g.fillRect(0, 0, S, S);
+  const k = S / lato;
+  const src = scatto || video;
+  g.drawImage(src, -x0 * k, -y0 * k, (scatto ? src.width : src.videoWidth) * k, (scatto ? src.height : src.videoHeight) * k);
+  const punti = ris.landmarks.positions.map(p => [(p.x - x0) * k, (p.y - y0) * k]);
+  const px = g.getImageData(punti[29][0] - 45, punti[29][1], 1, 1).data;
+  fumetto(c);
+  return {nome, desc: Array.from(ris.descriptor), punti, pelle: `rgb(${px[0]},${px[1]},${px[2]})`,
+          img: c.toDataURL('image/jpeg', .9)};
+}
+
+function carica(profilo) {
+  if (!profilo) { attivo = null; ctx.clearRect(0, 0, S, S); return; }
+  const img = new Image();
+  img.onload = () => attivo = {...profilo, foto: img};
+  img.src = profilo.img;
+}
+
+function percorso(punti) {
+  ctx.beginPath();
+  punti.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y));
+  ctx.closePath();
+}
+
+function disegna(t) {
+  requestAnimationFrame(disegna);
+  if (!attivo) return;
+  const P = attivo.punti, q = i => P[i], giu = (i, d) => [P[i][0], P[i][1] + d];
+  ctx.drawImage(attivo.foto, 0, 0);
+  const d = parlaDa ? Math.abs(Math.sin((t - parlaDa) / 90) * Math.sin((t - parlaDa) / 233)) * 22 : 0;
+  if (d > 1) {
+    ctx.save();
+    percorso([60,67,66,65,64,11,10,9,8,7,6,5].map(i => giu(i, d))); ctx.clip();
+    ctx.drawImage(attivo.foto, 0, d);
+    ctx.restore();
+    percorso([q(60), q(61), q(62), q(63), q(64), giu(65, d), giu(66, d), giu(67, d)]);
+    ctx.fillStyle = '#4a1518'; ctx.fill();
+  }
+  if (t % 3800 < 130) for (const occhio of [[36,37,38,39,40,41], [42,43,44,45,46,47]]) {
+    percorso(occhio.map(q)); ctx.fillStyle = ctx.strokeStyle = attivo.pelle;
+    ctx.lineWidth = 6; ctx.fill(); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(...q(occhio[0])); ctx.lineTo(...q(occhio[3]));
+    ctx.strokeStyle = '#3a2a25'; ctx.lineWidth = 3; ctx.stroke();
+  }
+}
+
+// Punto di aggancio per l'altra applicazione: avatarDiParla("testo")
+function avatarDiParla(testo) {
+  if (!attivo || !testo) return;
+  speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(testo);
+  u.lang = 'it-IT';
+  u.onstart = () => parlaDa = performance.now();
+  u.onend = u.onerror = () => parlaDa = 0;
+  speechSynthesis.speak(u);
+}
+
+async function confronta() {
+  const profili = leggi();
+  if (profili.length) {
+    const ris = await rileva();
+    if (ris) {
+      const [dist, p] = profili.map(p => [faceapi.euclideanDistance(ris.descriptor, p.desc), p])
+                               .sort((a, b) => a[0] - b[0])[0];
+      if (dist < SOGLIA) {
+        stato(`Riconosciuto: ${p.nome} (distanza ${dist.toFixed(2)})`);
+        if (attivo?.img !== p.img) carica(p);
+      } else stato('Volto non riconosciuto');
+      if (dist >= SOGLIA) carica(null);
+    } else stato('Nessun volto trovato');
+  }
+}
+
+async function riconosci() {
+  await confronta();
+  setTimeout(riconosci, 1000);
+}
+
+$('foto').onchange = async e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const img = new Image();
+  img.src = URL.createObjectURL(file);
+  await img.decode();
+  const k = Math.min(1, 1280 / Math.max(img.width, img.height));
+  scatto = document.createElement('canvas');
+  scatto.width = img.width * k; scatto.height = img.height * k;
+  scatto.getContext('2d').drawImage(img, 0, 0, scatto.width, scatto.height);
+  URL.revokeObjectURL(img.src);
+  e.target.value = '';
+  stato('Analizzo la foto…');
+  if (leggi().length) await confronta();
+  else stato('Foto caricata: scrivi il nome e premi "Registrami".');
+};
+
+$('registra').onclick = async () => {
+  const nome = $('nome').value.trim();
+  if (!nome) return stato('Scrivi prima il tuo nome');
+  stato('Creo il tuo avatar…');
+  const ris = (scatto || video.srcObject) && await rileva();
+  if (!ris) return stato('Non vedo il volto: riprova con più luce');
+  const p = creaProfilo(nome, ris);
+  salva([...leggi().filter(x => x.nome !== nome), p]);
+  carica(p);
+  stato(`Registrato: ${nome}. Premi "Parla".`);
+};
+$('cancella').onclick = () => { salva([]); carica(null); stato('Profili cancellati'); };
+$('parla').onclick = () => attivo ? avatarDiParla($('testo').value) : stato('Prima registrati');
+
+(async () => {
+  try {
+    await Promise.all([faceapi.nets.tinyFaceDetector, faceapi.nets.faceLandmark68Net,
+                       faceapi.nets.faceRecognitionNet].map(n => n.loadFromUri(MODELLI)));
+    requestAnimationFrame(disegna);
+    try {
+      video.srcObject = await navigator.mediaDevices.getUserMedia({video: {width: 1280, height: 720}});
+      await video.play();
+    } catch {
+      video.hidden = true;
+      $('senzaCamera').hidden = false;
+      $('foto').disabled = $('registra').disabled = false;
+      return stato('Pronto: scatta un selfie, scrivi il nome e premi "Registrami".');
+    }
+    $('registra').disabled = false;
+    stato('Pronto: guarda la webcam, scrivi il nome e premi "Registrami".');
+    riconosci();
+  } catch (e) { stato('Errore: ' + e.message); }
+})();
+</script>
+</html>
